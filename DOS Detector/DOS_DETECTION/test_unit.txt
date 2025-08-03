@@ -1,0 +1,36 @@
+import unittest
+import numpy as np
+from Train.py import calculate_packet_flow_rate, compute_z_score, classify_traffic, train_and_analyze
+
+class TestDoSDetection(unittest.TestCase):
+    def setUp(self):
+        self.model = train_and_analyze()
+
+    def test_packet_flow_rate_normal(self):
+        result = calculate_packet_flow_rate(2844, 45.09)
+        self.assertAlmostEqual(result, 63.07, places=2, msg="PFR calculation incorrect")
+
+    def test_packet_flow_rate_zero_packets(self):
+        result = calculate_packet_flow_rate(0, 1)
+        self.assertEqual(result, 0, msg="PFR should be 0 with no packets")
+
+    def test_z_score_anomaly(self):
+        result = compute_z_score(45.09, 0.909, 11.27)
+        self.assertAlmostEqual(result, 3.92, places=2, msg="Z-score for anomaly incorrect")
+
+    def test_z_score_normal(self):
+        result = compute_z_score(0.00, 0.909, 11.27)
+        self.assertAlmostEqual(result, -0.081, places=3, msg="Z-score for normal traffic incorrect")
+
+    def test_classify_traffic_normal(self):
+        features = np.array([10, 0.5, 0.1])
+        result = classify_traffic(features, self.model)
+        self.assertEqual(result[0], 0, msg="Should classify as normal")
+
+    def test_classify_traffic_attack(self):
+        features = np.array([60, 45, 3.5])
+        result = classify_traffic(features, self.model)
+        self.assertEqual(result[0], 1, msg="Should classify as attack")
+
+if __name__ == "__main__":
+    unittest.main()

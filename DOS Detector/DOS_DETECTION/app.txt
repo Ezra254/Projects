@@ -1,0 +1,431 @@
+import streamlit as st
+import pandas as pd
+import numpy as np
+import plotly.express as px
+import plotly.graph_objects as go
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
+from scapy.all import sniff, IP, TCP, UDP, rdpcap
+import joblib
+import os
+
+from dos_detector import parse_packet_data, extract_features_from_packets, train_and_analyze, detect_dos
+
+script_dir = os.path.dirname(os.path.abspath(__file__))
+pretrained_model_path = os.path.join(script_dir, "dos_model.joblib")
+
+st.markdown("""
+    <style>
+    body {
+        background-image: url("https://images.unsplash.com/photo-1516321318423-f06f85e504b3");
+        background-size: cover;
+        background-attachment: fixed;
+    }
+    .stApp {
+        background: rgba(0, 0, 0, 0.85);
+        border-radius: 15px;
+        padding: 30px;
+        box-shadow: 0 4px 8px rgba(0, 0, 0, 0.2);
+    }
+    h1, h2, h3, h4, h5, h6 {
+        color: #00d4ff;
+        font-family: 'Arial', sans-serif;
+        text-shadow: 1px 1px 2px rgba(0, 0, 0, 0.5);
+    }
+    p, div, span, label, .stMarkdown, .stText {
+        color: #e0e0e0;
+        font-family: 'Arial', sans-serif;
+        font-size: 16px;
+    }
+    .stButton>button {
+        background-color: #00d4ff;
+        color: #1a1a1a;
+        border-radius: 8px;
+        font-weight: bold;
+        border: none;
+        padding: 10px 20px;
+        transition: all 0.3s ease;
+    }
+    .stButton>button:hover {
+        background-color: #00b0d6;
+        box-shadow: 0 2px 4px rgba(0, 0, 0, 0.3);
+    }
+    .stSidebar .stRadio > label, .stSidebar .stSlider > label, .stSidebar .stSelectbox > label {
+        color: #00d4ff;
+        font-weight: bold;
+    }
+    .stSidebar .stRadio > div > label, .stSidebar .stSelectbox > div > div {
+        color: #e0e0e0;
+    }
+    </style>
+""", unsafe_allow_html=True)
+
+# Initialize session state
+if 'results' not in st.session_state:
+    st.session_state.results = {
+        'data_df': pd.DataFrame(), 'pred': [], 'prob': [], 'y_val': [], 'val_pred': [], 'model': None,
+        'ref_pred': [], 'dos_pred': [], 'ref_prob': [], 'dos_prob': [], 'test_df': pd.DataFrame()
+    }
+if 'action_triggered' not in st.session_state:
+    st.session_state.action_triggered = False
+if 'dataset_uploaded' not in st.session_state:
+    st.session_state.dataset_uploaded = False
+if 'has_both_classes' not in st.session_state:
+    st.session_state.has_both_classes = False
+if 'dos_model' not in st.session_state:
+    st.session_state.dos_model = None
+if 'ref_csv' not in st.session_state:
+    st.session_state.ref_csv = None
+if 'dos_csv' not in st.session_state:
+    st.session_state.dos_csv = None
+
+def reset_results():
+    st.session_state.results = {
+        'data_df': pd.DataFrame(), 'pred': [], 'prob': [], 'y_val': [], 'val_pred': [], 'model': None,
+        'ref_pred': [], 'dos_pred': [], 'ref_prob': [], 'dos_prob': [], 'test_df': pd.DataFrame()
+    }
+    st.session_state.action_triggered = False
+    st.session_state.dos_model = None
+    st.session_state.dataset_uploaded = False
+    st.session_state.has_both_classes = False
+
+def validate_csv_content(csv_string):
+    expected_header = '"time","source IP","destination IP","packet length","information","label"'
+    lines = csv_string.strip().split('\n')
+    if not lines:
+        return False, "CSV is empty"
+    if lines[0].strip() != expected_header:
+        return False, f"Invalid header. Expected: {expected_header}, Got: {lines[0].strip()}"
+    for i, line in enumerate(lines[1:], start=2):
+        parts = line.strip().split(',')
+        if len(parts) != 6:
+            return False, f"Invalid number of columns at line {i}: expected 6, got {len(parts)}"
+        try:
+            float(parts[0].strip('"'))
+            for ip in (parts[1].strip('"'), parts[2].strip('"')):
+                octets = ip.split('.')
+                if len(octets) != 4 or not all(0 <= int(octet) <= 255 for octet in octets):
+                    return False, f"Invalid IP address at line {i}: {ip}"
+            int(parts[3].strip('"'))
+            label = int(parts[5].strip('"'))
+            if label not in (0, 1):
+                return False, f"Invalid label at line {i}: {label}, must be 0 or 1"
+        except ValueError as e:
+            return False, f"Invalid data at line {i}: {str(e)}"
+    return True, ""
+
+def check_labels(csv_string):
+    lines = csv_string.strip().split('\n')[1:]
+    labels = set()
+    for line in lines:
+        if line.strip():
+            label = int(line.strip().split(',')[-1].strip('"'))
+            labels.add(label)
+        if len(labels) == 2:
+            return True
+    return labels
+
+def generate_test_dataset():
+    normal_packets = 250
+    attack_packets = 250
+    sim_packets = []
+    current_time = 0.0
+
+    for _ in range(normal_packets):
+        sim_packets.append({
+            'time': current_time,
+            'source IP': f"192.168.68.{np.random.randint(10, 50)}",
+            'destination IP': "192.168.68.50",
+            'packet length': 98,
+            'information': "ICMP",
+            'label': 0
+        })
+        current_time += np.random.uniform(0.5, 1.5)
+
+    for _ in range(attack_packets):
+        sim_packets.append({
+            'time': current_time,
+            'source IP': "192.168.68.100",
+            'destination IP': "192.168.68.50",
+            'packet length': 40,
+            'information': "TCP SYN",
+            'label': 1
+        })
+        current_time += np.random.exponential(0.02)
+
+    packet_text = '"time","source IP","destination IP","packet length","information","label"\n' + \
+                  '\n'.join([f'"{p["time"]}","{p["source IP"]}","{p["destination IP"]}",'
+                            f'"{p["packet length"]}","{p["information"]}","{p["label"]}"'
+                            for p in sim_packets])
+    return packet_text
+
+def combine_with_synthetic(csv_string, synthetic_data):
+    original_lines = csv_string.strip().split('\n')
+    synthetic_lines = synthetic_data.strip().split('\n')[1:]
+    combined_lines = original_lines + synthetic_lines
+    return '\n'.join(combined_lines)
+
+def load_model(packet_text, network_type):
+    try:
+        model, pred, prob, features, y_val, val_pred = train_and_analyze(packet_text, time_window, threshold=threshold)
+        return model, pred, prob, features, y_val, val_pred
+    except Exception as e:
+        st.error(f"Error in training: {str(e)}")
+        return None, [], [], [], [], []
+
+st.sidebar.header("Configuration")
+time_window = st.sidebar.slider("Time Window (seconds)", 1, 30, 5)
+threshold = st.sidebar.slider("Prediction Threshold", 0.1, 0.9, 0.3, 0.05)
+network_type = st.sidebar.selectbox("Network Type", ["Home", "Enterprise", "Cloud"])
+
+st.title("DoS Attack Detection - Educational Reference Model")
+
+st.header("Upload Reference (Normal Traffic)")
+ref_type = st.radio("Upload Type", ["CSV (Train Model)", "Model (.joblib)"], key="ref_type")
+ref_file = st.file_uploader("Upload Reference File", type=['csv', 'joblib'], key="ref_upload")
+if ref_file is not None:
+    reset_results()
+    if ref_type == "CSV (Train Model)" and ref_file.name.endswith('.csv'):
+        packet_text = ref_file.read().decode('utf-8')
+        is_valid, error_message = validate_csv_content(packet_text)
+        if not is_valid:
+            st.error(f"Reference CSV validation failed: {error_message}")
+        else:
+            st.session_state.ref_csv = packet_text
+            st.success("Reference CSV uploaded successfully!")
+    elif ref_type == "Model (.joblib)" and ref_file.name.endswith('.joblib'):
+        with st.spinner("Loading reference model..."):
+            temp_model_path = os.path.join(script_dir, "temp_ref_model.joblib")
+            with open(temp_model_path, 'wb') as f:
+                f.write(ref_file.read())
+            model = joblib.load(temp_model_path)
+            os.remove(temp_model_path)
+            st.session_state.results['model'] = model
+            st.session_state.dataset_uploaded = True
+            st.session_state.has_both_classes = True
+            st.success("Reference model loaded successfully!")
+    else:
+        st.error("File type mismatch with selected upload type.")
+
+st.header("Upload DoS-Experienced Data")
+dos_type = st.radio("Upload Type", ["CSV (Train Model)", "Model (.joblib)"], key="dos_type")
+dos_file = st.file_uploader("Upload DoS File", type=['csv', 'joblib'], key="dos_upload")
+if dos_file is not None:
+    if dos_type == "CSV (Train Model)" and dos_file.name.endswith('.csv'):
+        packet_text = dos_file.read().decode('utf-8')
+        is_valid, error_message = validate_csv_content(packet_text)
+        if not is_valid:
+            st.error(f"DoS CSV validation failed: {error_message}")
+        else:
+            st.session_state.dos_csv = packet_text
+            st.success("DoS CSV uploaded successfully!")
+    elif dos_type == "Model (.joblib)" and dos_file.name.endswith('.joblib'):
+        with st.spinner("Loading DoS model..."):
+            temp_model_path = os.path.join(script_dir, "temp_dos_model.joblib")
+            with open(temp_model_path, 'wb') as f:
+                f.write(dos_file.read())
+            model = joblib.load(temp_model_path)
+            os.remove(temp_model_path)
+            st.session_state.dos_model = model
+            st.success("DoS model loaded successfully!")
+    else:
+        st.error("File type mismatch with selected upload type.")
+
+st.header("Generate Models from CSVs")
+both_csvs_loaded = (st.session_state.ref_csv is not None and st.session_state.dos_csv is not None and
+                    ref_type == "CSV (Train Model)" and dos_type == "CSV (Train Model)")
+if st.button("Generate Models", disabled=not both_csvs_loaded):
+    with st.spinner("Training models..."):
+        reset_results()
+        synthetic_data = generate_test_dataset()
+
+        ref_packet_text = st.session_state.ref_csv
+        ref_labels = check_labels(ref_packet_text)
+        if ref_labels != {0, 1}:
+            st.warning(f"Reference dataset has labels {ref_labels}. Augmenting with synthetic data.")
+            ref_packet_text = combine_with_synthetic(ref_packet_text, synthetic_data)
+        ref_model, ref_pred, ref_prob, ref_features, ref_y_val, ref_val_pred = load_model(ref_packet_text, network_type)
+        
+        dos_packet_text = st.session_state.dos_csv
+        dos_labels = check_labels(dos_packet_text)
+        if dos_labels != {0, 1}:
+            st.warning(f"DoS dataset has labels {dos_labels}. Augmenting with synthetic data.")
+            dos_packet_text = combine_with_synthetic(dos_packet_text, synthetic_data)
+        dos_model, dos_pred, dos_prob, dos_features, dos_y_val, dos_val_pred = load_model(dos_packet_text, network_type)
+
+        if ref_model and dos_model:
+            st.session_state.results['model'] = ref_model
+            st.session_state.dos_model = dos_model
+            st.session_state.dataset_uploaded = True
+            st.session_state.has_both_classes = True
+            st.session_state.results['data_df'] = pd.DataFrame(ref_features)
+            st.session_state.results['pred'] = ref_pred
+            st.session_state.results['prob'] = ref_prob
+            st.session_state.results['y_val'] = ref_y_val
+            st.session_state.results['val_pred'] = ref_val_pred
+            st.session_state.action_triggered = True
+            st.success("Both reference and test model successfully generated!")
+        else:
+            st.error("Failed to generate one or both models.")
+
+st.header("Compare Models")
+if st.button("Compare Models"):
+    if st.session_state.results['model'] is None or st.session_state.dos_model is None:
+        st.error("Both reference and DoS models must be uploaded or trained before comparison.")
+    else:
+        with st.spinner("Comparing models..."):
+            test_packet_text = generate_test_dataset()
+            packets = parse_packet_data(test_packet_text)
+            features = extract_features_from_packets(packets, time_window)
+            
+            # Use all features expected by the models
+            feature_columns = ['packet_flow_rate', 'mean_packet_size', 'std_packet_size', 
+                               'mean_ipat', 'std_ipat', 'z_score_ipat', 'unique_source_ips', 
+                               'packet_count_per_ip', 'max_packet_size', 'syn_to_ack_ratio', 
+                               'http_request_rate', 'source_ip_entropy']
+            df = pd.DataFrame(features)
+            X = df[feature_columns]
+            
+            # Get predictions and probabilities with error handling
+            try:
+                ref_proba = st.session_state.results['model'].predict_proba(X)
+                if ref_proba.shape[1] == 2:
+                    ref_prob = ref_proba[:, 1]
+                    ref_pred = (ref_prob >= threshold).astype(int)
+                else:
+                    st.warning("Reference model predicts only one class. Assuming all predictions are the known class.")
+                    ref_pred = np.full(len(X), st.session_state.results['model'].classes_[0])
+                    ref_prob = ref_proba[:, 0] if st.session_state.results['model'].classes_[0] == 1 else 1 - ref_proba[:, 0]
+            except Exception as e:
+                st.error(f"Error with reference model prediction: {str(e)}")
+                ref_pred, ref_prob = np.zeros(len(X)), np.zeros(len(X))
+
+            try:
+                dos_proba = st.session_state.dos_model.predict_proba(X)
+                if dos_proba.shape[1] == 2:
+                    dos_prob = dos_proba[:, 1]
+                    dos_pred = (dos_prob >= threshold).astype(int)
+                else:
+                    st.warning("DoS model predicts only one class. Assuming all predictions are the known class.")
+                    dos_pred = np.full(len(X), st.session_state.dos_model.classes_[0])
+                    dos_prob = dos_proba[:, 0] if st.session_state.dos_model.classes_[0] == 1 else 1 - dos_proba[:, 0]
+            except Exception as e:
+                st.error(f"Error with DoS model prediction: {str(e)}")
+                dos_pred, dos_prob = np.zeros(len(X)), np.zeros(len(X))
+            
+            y_val = [f['label'] for f in features]
+            st.session_state.results['ref_pred'] = ref_pred
+            st.session_state.results['dos_pred'] = dos_pred
+            st.session_state.results['ref_prob'] = ref_prob
+            st.session_state.results['dos_prob'] = dos_prob
+            st.session_state.results['test_df'] = pd.DataFrame(features)
+            st.session_state.results['y_val'] = y_val
+            st.session_state.action_triggered = True
+if st.session_state.action_triggered:
+    if not st.session_state.results['test_df'].empty:
+        st.header("Model Comparison Results")
+        test_df = st.session_state.results['test_df']
+        ref_pred = st.session_state.results['ref_pred']
+        dos_pred = st.session_state.results['dos_pred']
+        y_val = st.session_state.results['y_val']
+
+        test_df['Ref Prediction'] = ['Attack' if p == 1 else 'Normal' for p in ref_pred]
+        test_df['DoS Prediction'] = ['Attack' if p == 1 else 'Normal' for p in dos_pred]
+        test_df['Time Window'] = range(len(test_df))
+
+        fig1 = px.line(test_df, x='Time Window', y='packet_flow_rate', color='Ref Prediction',
+                       color_discrete_map={'Attack': 'red', 'Normal': 'teal'},
+                       title="Packet Flow Rate (Reference Model)")
+        fig2 = px.line(test_df, x='Time Window', y='packet_flow_rate', color='DoS Prediction',
+                       color_discrete_map={'Attack': 'red', 'Normal': 'teal'},
+                       title="Packet Flow Rate (DoS Model)")
+        st.plotly_chart(fig1)
+        st.plotly_chart(fig2)
+
+        fig3 = px.line(test_df, x='Time Window', y='unique_source_ips', color='Ref Prediction',
+                       color_discrete_map={'Attack': 'red', 'Normal': 'teal'},
+                       title="Unique Source IPs (Reference Model)")
+        fig4 = px.line(test_df, x='Time Window', y='unique_source_ips', color='DoS Prediction',
+                       color_discrete_map={'Attack': 'red', 'Normal': 'teal'},
+                       title="Unique Source IPs (DoS Model)")
+        st.plotly_chart(fig3)
+        st.plotly_chart(fig4)
+
+        st.subheader("Feature Importance Comparison")
+        feature_names = ['packet_flow_rate', 'mean_packet_size', 'std_packet_size', 
+                         'mean_ipat', 'std_ipat', 'z_score_ipat', 'unique_source_ips', 
+                         'packet_count_per_ip', 'max_packet_size', 'syn_to_ack_ratio', 
+                         'http_request_rate', 'source_ip_entropy']
+        ref_importances = st.session_state.results['model'].feature_importances_
+        dos_importances = st.session_state.dos_model.feature_importances_
+        fig5 = go.Figure(data=[
+            go.Bar(name='Reference Model', x=ref_importances, y=feature_names, orientation='h'),
+            go.Bar(name='DoS Model', x=dos_importances, y=feature_names, orientation='h')
+        ])
+        fig5.update_layout(barmode='group', title="Feature Importance Comparison", xaxis_title="Importance")
+        st.plotly_chart(fig5)
+
+        st.subheader("Model Evaluation Metrics")
+        st.write("Reference Model:")
+        st.write(f"Accuracy: {accuracy_score(y_val, ref_pred):.2f}")
+        st.write(f"Precision: {precision_score(y_val, ref_pred, zero_division=0):.2f}")
+        st.write(f"Recall: {recall_score(y_val, ref_pred, zero_division=0):.2f}")
+        st.write(f"F1-Score: {f1_score(y_val, ref_pred, zero_division=0):.2f}")
+        st.write("DoS Model:")
+        st.write(f"Accuracy: {accuracy_score(y_val, dos_pred):.2f}")
+        st.write(f"Precision: {precision_score(y_val, dos_pred, zero_division=0):.2f}")
+        st.write(f"Recall: {recall_score(y_val, dos_pred, zero_division=0):.2f}")
+        st.write(f"F1-Score: {f1_score(y_val, dos_pred, zero_division=0):.2f}")
+
+        test_df.to_csv("comparison_results.csv", index=False)
+        st.download_button(
+            label="Download Comparison Results as CSV",
+            data=open("comparison_results.csv", "rb").read(),
+            file_name="comparison_results.csv",
+            mime="text/csv"
+        )
+    elif not st.session_state.results['data_df'].empty:
+        st.header("Reference Model Results")
+        data_df = st.session_state.results['data_df']
+        pred = st.session_state.results['pred']
+        data_df['Prediction'] = ['Attack' if p == 1 else 'Normal' for p in pred]
+        data_df['Time Window'] = range(len(data_df))
+
+        fig1 = px.line(data_df, x='Time Window', y='packet_flow_rate', color='Prediction',
+                       color_discrete_map={'Attack': 'red', 'Normal': 'teal'},
+                       title="Packet Flow Rate Over Time Windows")
+        st.plotly_chart(fig1)
+
+        fig2 = px.line(data_df, x='Time Window', y='unique_source_ips', color='Prediction',
+                       color_discrete_map={'Attack': 'red', 'Normal': 'teal'},
+                       title="Unique Source IPs Over Time Windows")
+        st.plotly_chart(fig2)
+
+        st.subheader("Feature Importance")
+        feature_names = ['packet_flow_rate', 'mean_packet_size', 'std_packet_size', 
+                         'mean_ipat', 'std_ipat', 'z_score_ipat', 'unique_source_ips', 
+                         'packet_count_per_ip', 'max_packet_size', 'syn_to_ack_ratio', 
+                         'http_request_rate', 'source_ip_entropy']
+        importances = st.session_state.results['model'].feature_importances_
+        fig3 = go.Figure(data=[go.Bar(x=importances, y=feature_names, orientation='h')])
+        fig3.update_layout(title="Feature Importance", xaxis_title="Importance", yaxis_title="Feature")
+        st.plotly_chart(fig3)
+
+        st.subheader("Model Evaluation")
+        if st.session_state.results['y_val'] and st.session_state.results['val_pred']:
+            y_val = st.session_state.results['y_val']
+            val_pred = st.session_state.results['val_pred']
+            st.write(f"Accuracy: {accuracy_score(y_val, val_pred):.2f}")
+            st.write(f"Precision: {precision_score(y_val, val_pred, zero_division=0):.2f}")
+            st.write(f"Recall: {recall_score(y_val, val_pred, zero_division=0):.2f}")
+            st.write(f"F1-Score: {f1_score(y_val, val_pred, zero_division=0):.2f}")
+        else:
+            st.warning("True labels not available for evaluation.")
+
+        data_df.to_csv("reference_results.csv", index=False)
+        st.download_button(
+            label="Download Reference Results as CSV",
+            data=open("reference_results.csv", "rb").read(),
+            file_name="reference_results.csv",
+            mime="text/csv"
+        )

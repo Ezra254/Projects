@@ -1,0 +1,212 @@
+import os
+import sys
+import csv
+from scapy.all import rdpcap, IP, TCP, UDP
+from collections import defaultdict
+import time
+import numpy as np
+
+def infer_label(packet, src_ip_counts, current_time, time_window=1.0, network_type="enterprise"):
+    """
+    Infer a label for the packet based on heuristics for different DoS attacks and network types.
+    
+    Args:
+        packet: Scapy packet object.
+        src_ip_counts (dict): Dictionary tracking packet counts per source IP.
+        current_time (float): Current packet timestamp.
+        time_window (float): Time window for calculating packet rate (seconds).
+        network_type (str): Type of network ("home", "enterprise", "cloud").
+    
+    Returns:
+        int: 0 (normal) or 1 (attack).
+    """
+    if IP not in packet:
+        return 0
+    src_ip = packet[IP].src
+
+    # Track packet timestamps for this source IP
+    if src_ip not in src_ip_counts:
+        src_ip_counts[src_ip] = []
+    src_ip_counts[src_ip].append(current_time)
+    src_ip_counts[src_ip] = [t for t in src_ip_counts[src_ip] if current_time - t <= time_window]
+
+    # Calculate packet rate (packets per second)
+    packet_rate = len(src_ip_counts[src_ip]) / time_window
+
+    # Define thresholds based on network type
+    if network_type == "home":
+        packet_rate_threshold = 100
+        syn_to_ack_threshold = 5
+        http_request_threshold = 20
+    elif network_type == "enterprise":
+        packet_rate_threshold = 1000
+        syn_to_ack_threshold = 10
+        http_request_threshold = 50
+    else:  # cloud
+        packet_rate_threshold = 5000
+        syn_to_ack_threshold = 15
+        http_request_threshold = 100
+
+    # Heuristics for different attack types
+    label = 0
+    if packet_rate > packet_rate_threshold:
+        label = 1  # Volume-based attack (e.g., SYN flood, UDP flood)
+    if TCP in packet:
+        if packet[TCP].flags & 0x02 and not packet[TCP].flags & 0x10:  # SYN without ACK
+            # Check SYN-to-ACK ratio (simplified: count SYN packets in window)
+            syn_count = sum(1 for t in src_ip_counts[src_ip] if TCP in packet and packet[TCP].flags & 0x02)
+            ack_count = sum(1 for t in src_ip_counts[src_ip] if TCP in packet and packet[TCP].flags & 0x10)
+            syn_to_ack_ratio = syn_count / ack_count if ack_count > 0 else float('inf')
+            if syn_to_ack_ratio > syn_to_ack_threshold:
+                label = 1  # SYN flood
+        # HTTP flood or Slowloris (simplified: check for HTTP-like traffic)
+        if packet[TCP].dport == 80 or packet[TCP].sport == 80:
+            http_requests = sum(1 for t in src_ip_counts[src_ip] if (TCP in packet and (packet[TCP].dport == 80 or packet[TCP].sport == 80)))
+            http_rate = http_requests / time_window
+            if http_rate > http_request_threshold:
+                label = 1  # HTTP flood
+            if len(packet) < 100 and (packet[TCP].dport == 80 or packet[TCP].sport == 80):
+                label = 1  # Slowloris (small packets to HTTP port)
+    if UDP in packet:
+        if packet_rate > packet_rate_threshold:
+            label = 1  # UDP flood
+    if packet[IP].proto == 1:  # ICMP
+        if packet_rate > packet_rate_threshold:
+            label = 1  # ICMP flood (e.g., Smurf attack)
+
+    return label
+
+def convert_pcap_to_csv(pcap_file, output_csv, network_type="enterprise"):
+    """
+    Convert a PCAP file to a CSV file with inferred labels for DoS attacks.
+    
+    Args:
+        pcap_file (str): Path to the input PCAP file.
+        output_csv (str): Path to the output CSV file.
+        network_type (str): Type of network ("home", "enterprise", "cloud").
+    """
+    # Check if the input file exists
+    pcap_file = os.path.abspath(pcap_file)
+    if not os.path.exists(pcap_file):
+        print(f"Error: PCAP file '{pcap_file}' does not exist.")
+        return False
+
+    # Read the PCAP file
+    try:
+        packets = rdpcap(pcap_file)
+    except Exception as e:
+        print(f"Error reading PCAP file '{pcap_file}': {str(e)}")
+        return False
+
+    if not packets:
+        print(f"Error: No packets found in the PCAP file '{pcap_file}'.")
+        return False
+
+    # Get the timestamp of the first packet to calculate relative time
+    start_time = packets[0].time
+
+    # Track packet counts per source IP for label inference
+    src_ip_counts = defaultdict(list)
+
+    # Prepare the CSV data
+    csv_data = []
+    header = ["time", "source IP", "destination IP", "packet length", "information", "label"]
+    csv_data.append(header)
+
+    # Process each packet
+    for pkt in packets:
+        if IP not in pkt:
+            continue
+
+        # Extract required fields
+        relative_time = pkt.time - start_time
+        src_ip = pkt[IP].src
+        dst_ip = pkt[IP].dst
+        pkt_len = len(pkt)
+
+        # Determine protocol and additional information
+        info = "Unknown"
+        if TCP in pkt:
+            info = "TCP"
+            if pkt[TCP].flags & 0x02:  # SYN flag
+                info = "TCP SYN"
+            if pkt[TCP].dport == 80 or pkt[TCP].sport == 80:
+                info = "HTTP"
+        elif UDP in pkt:
+            info = "UDP"
+        elif pkt[IP].proto == 1:  # ICMP
+            info = "ICMP"
+
+        # Infer label based on network type and attack heuristics
+        label = infer_label(pkt, src_ip_counts, pkt.time, time_window=1.0, network_type=network_type)
+
+        # Add the row to CSV data
+        row = [f"{relative_time:.6f}", src_ip, dst_ip, str(pkt_len), info, str(label)]
+        csv_data.append(row)
+
+    # Ensure the output directory exists
+    output_dir = os.path.dirname(output_csv)
+    if output_dir and not os.path.exists(output_dir):
+        os.makedirs(output_dir)
+
+    # Write to CSV file
+    try:
+        with open(output_csv, 'w', newline='') as f:
+            writer = csv.writer(f, quoting=csv.QUOTE_ALL)
+            writer.writerows(csv_data)
+        print(f"Successfully wrote CSV file to '{output_csv}' with {len(csv_data)-1} packets.")
+        return True
+    except Exception as e:
+        print(f"Error writing CSV file '{output_csv}': {str(e)}")
+        return False
+
+def main():
+    # Check command-line arguments for network type
+    if len(sys.argv) != 2:
+        print("Usage: python generate_csv_from_pcap.py <network_type>")
+        print("network_type: 'home', 'enterprise', or 'cloud'")
+        sys.exit(1)
+
+    network_type = sys.argv[1].lower()
+    if network_type not in ["home", "enterprise", "cloud"]:
+        print("Error: network_type must be 'home', 'enterprise', or 'cloud'")
+        sys.exit(1)
+
+    # Define the directory containing Wireshark PCAP files
+    pcap_dir = r"C:\Users\Shitote\Downloads\Live"
+    
+    # Check if the directory exists
+    if not os.path.exists(pcap_dir):
+        print(f"Error: Directory '{pcap_dir}' does not exist.")
+        sys.exit(1)
+
+    # Determine the project root directory
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    project_dir = script_dir
+    store_dir = os.path.join(project_dir, "store")
+
+    # Find all PCAP files in the specified directory
+    pcap_files = [f for f in os.listdir(pcap_dir) if f.lower().endswith(('.pcap', '.pcapng'))]
+    if not pcap_files:
+        print(f"No PCAP files found in directory '{pcap_dir}'.")
+        sys.exit(1)
+
+    print(f"Found {len(pcap_files)} PCAP files in '{pcap_dir}': {pcap_files}")
+
+    # Process each PCAP file
+    for pcap_file in pcap_files:
+        pcap_path = os.path.join(pcap_dir, pcap_file)
+        # Generate a unique CSV filename based on timestamp and original filename
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        base_name = os.path.splitext(pcap_file)[0]
+        output_csv = os.path.join(store_dir, f"packet_data_{base_name}_{timestamp}.csv")
+        
+        print(f"Processing PCAP file: {pcap_path}")
+        success = convert_pcap_to_csv(pcap_path, output_csv, network_type)
+        if success:
+            print(f"CSV file has been saved to '{output_csv}' and will be picked up by train_dos_model.py.")
+        else:
+            print(f"Failed to process PCAP file '{pcap_path}'.")
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,67 @@
+# generate_packet_data.py
+import pandas as pd
+import numpy as np
+import random
+
+def generate_packet_data(output_file, num_packets=1000, seed=None):
+    """
+    Generate synthetic packet data for DoS detection.
+    Args:
+        output_file (str): Path to save the CSV file.
+        num_packets (int): Number of packets to generate.
+        seed (int): Random seed for reproducibility.
+    """
+    # Set random seed for reproducibility
+    if seed is not None:
+        np.random.seed(seed)
+        random.seed(seed)
+
+    # Randomly determine the number of attack packets (between 30% and 70% of total packets)
+    num_attack_packets = np.random.randint(int(num_packets * 0.3), int(num_packets * 0.7))
+    num_normal_packets = num_packets - num_attack_packets
+
+    # Generate timestamps with normal and attack traffic
+    normal_intervals = np.random.exponential(0.3, num_normal_packets)
+    attack_intervals = np.random.exponential(0.2, num_attack_packets)
+    intervals = np.concatenate([normal_intervals, attack_intervals])
+    
+    # Shuffle the intervals to mix normal and attack traffic
+    np.random.shuffle(intervals)
+    timestamps = np.cumsum(intervals)
+
+    # Generate packet data
+    packets = []
+    attack_indices = set(np.random.choice(num_packets, num_attack_packets, replace=False))
+    
+    for i in range(num_packets):
+        if i in attack_indices:
+            # Attack traffic (simulate distributed attack from multiple IPs)
+            attack_ip = f"172.16.1.{random.randint(10, 20)}"  # Multiple attack IPs
+            packet = {
+                'time': timestamps[i],
+                'source IP': attack_ip,
+                'destination IP': "192.168.1.100",
+                'packet length': max(20, int(np.random.normal(65, 20))),  # Closer to normal traffic
+                'information': random.choice(["TCP SYN", "UDP Flood"]),
+                'label': 1
+            }
+        else:
+            # Normal traffic
+            packet = {
+                'time': timestamps[i],
+                'source IP': f"192.168.1.{random.randint(1, 255)}",
+                'destination IP': "192.168.1.100",
+                'packet length': max(20, int(np.random.normal(60, 15))),  # Increased variance
+                'information': random.choice(["TCP", "UDP", "ICMP"]),
+                'label': 0
+            }
+        packets.append(packet)
+
+    # Create DataFrame and save to CSV
+    df = pd.DataFrame(packets)
+    df.to_csv(output_file, index=False, quoting=csv.QUOTE_NONNUMERIC)
+
+if __name__ == "__main__":
+    import csv
+    # Use a different seed each time to create different datasets
+    generate_packet_data("packet_data.csv", seed=random.randint(0, 10000))

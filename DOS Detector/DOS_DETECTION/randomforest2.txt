@@ -1,0 +1,215 @@
+# train_dos_model.py
+import pandas as pd
+import numpy as np
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
+from sklearn.model_selection import train_test_split
+import joblib
+
+# Step 1: Parse the raw packet data from the CSV
+def parse_packet_data(packet_text):
+    """
+    Parse packet data from a CSV string into a list of packet dictionaries.
+    
+    Args:
+        packet_text (str): CSV string containing packet data.
+    
+    Returns:
+        list: List of packet dictionaries.
+    """
+    try:
+        # Read CSV string into a DataFrame
+        df = pd.read_csv(packet_text)
+        packets = df.to_dict('records')
+        return packets
+    except Exception as e:
+        print(f"Error parsing packet data: {str(e)}")
+        return []
+
+# Step 2: Extract derived features from packets
+def extract_features_from_packets(packets, time_window):
+    """
+    Extract features from packets by aggregating them into time windows.
+    
+    Args:
+        packets (list): List of packet dictionaries.
+        time_window (float): Size of the time window in seconds.
+    
+    Returns:
+        list: List of feature dictionaries for each time window.
+    """
+    if not packets:
+        return []
+
+    # Sort packets by time
+    packets = sorted(packets, key=lambda x: x['time'])
+    features = []
+    window_start = packets[0]['time']
+    window_packets = []
+    
+    for packet in packets:
+        packet_time = packet['time']
+        
+        # Check if the packet belongs to the current window
+        if packet_time < window_start + time_window:
+            window_packets.append(packet)
+        else:
+            # Process the current window
+            if window_packets:
+                features.append(compute_window_features(window_packets, window_start, time_window))
+            
+            # Start a new window
+            window_start = packet_time
+            window_packets = [packet]
+    
+    # Process the last window
+    if window_packets:
+        features.append(compute_window_features(window_packets, window_start, time_window))
+    
+    return features
+
+def compute_window_features(window_packets, window_start, time_window):
+    """
+    Compute features for a single time window.
+    
+    Args:
+        window_packets (list): List of packets in the window.
+        window_start (float): Start time of the window.
+        time_window (float): Size of the time window in seconds.
+    
+    Returns:
+        dict: Dictionary of features for the window.
+    """
+    # Compute packet flow rate
+    packet_count = len(window_packets)
+    window_duration = min(time_window, window_packets[-1]['time'] - window_start)
+    packet_flow_rate = packet_count / window_duration if window_duration > 0 else 0
+    
+    # Compute packet size statistics
+    packet_sizes = [p['packet length'] for p in window_packets]
+    mean_packet_size = np.mean(packet_sizes) if packet_sizes else 0
+    std_packet_size = np.std(packet_sizes) if packet_sizes else 0
+    max_packet_size = max(packet_sizes) if packet_sizes else 0
+    
+    # Compute inter-packet arrival times (IPAT)
+    timestamps = [p['time'] for p in window_packets]
+    ipat = np.diff(timestamps) if len(timestamps) > 1 else [0]
+    mean_ipat = np.mean(ipat) if len(ipat) > 0 else float('inf')
+    std_ipat = np.std(ipat) if len(ipat) > 0 else 0
+    
+    # Compute z-score of IPAT (simplified: assuming global mean/std are known or computed separately)
+    global_mean_ipat = 0.25  # Example value (should be computed from all windows)
+    global_std_ipat = 0.05   # Example value
+    z_score_ipat = (mean_ipat - global_mean_ipat) / global_std_ipat if global_std_ipat > 0 else 0
+    
+    # Compute source IP statistics
+    source_ips = [p['source IP'] for p in window_packets]
+    unique_source_ips = len(set(source_ips))
+    packet_count_per_ip = packet_count / unique_source_ips if unique_source_ips > 0 else 0
+    
+    # Determine the window's label (majority voting)
+    labels = [p['label'] for p in window_packets]
+    label = 1 if sum(labels) > len(labels) / 2 else 0
+    
+    return {
+        'packet_flow_rate': packet_flow_rate,
+        'mean_packet_size': mean_packet_size,
+        'std_packet_size': std_packet_size,
+        'mean_ipat': mean_ipat,
+        'std_ipat': std_ipat,
+        'z_score_ipat': z_score_ipat,
+        'unique_source_ips': unique_source_ips,
+        'packet_count_per_ip': packet_count_per_ip,
+        'max_packet_size': max_packet_size,
+        'label': label
+    }
+
+# Step 3: Train the Random Forest model
+def train_model(features):
+    """
+    Train a Random Forest model on the extracted features.
+    
+    Args:
+        features (list): List of feature dictionaries.
+    
+    Returns:
+        tuple: (model, X_train, X_test, y_train, y_test)
+    """
+    if not features:
+        print("No features available for training.")
+        return None, None, None, None, None
+    
+    # Convert features to a DataFrame
+    df = pd.DataFrame(features)
+    X = df[['packet_flow_rate', 'mean_packet_size', 'std_packet_size',
+            'mean_ipat', 'std_ipat', 'z_score_ipat', 'unique_source_ips',
+            'packet_count_per_ip', 'max_packet_size']]
+    y = df['label']
+    
+    # Split the data into training and testing sets
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+    
+    # Train the Random Forest model
+    model = RandomForestClassifier(n_estimators=100, random_state=42)
+    model.fit(X_train, y_train)
+    
+    # Evaluate the model
+    y_pred = model.predict(X_test)
+    print("Model Evaluation:")
+    print(f"Accuracy: {accuracy_score(y_test, y_pred):.2f}")
+    print(f"Precision: {precision_score(y_test, y_pred, zero_division=0):.2f}")
+    print(f"Recall: {recall_score(y_test, y_pred, zero_division=0):.2f}")
+    print(f"F1-Score: {f1_score(y_test, y_pred, zero_division=0):.2f}")
+    
+    return model, X_train, X_test, y_train, y_test
+
+# Main function to load the CSV, process features, and train the model
+def main(csv_file, time_window=5, model_file="dos_model.joblib"):
+    """
+    Load a CSV file, extract features, train a model, and save it.
+    
+    Args:
+        csv_file (str): Path to the CSV file.
+        time_window (float): Size of the time window in seconds.
+        model_file (str): Path to save the trained model.
+    """
+    # Load the CSV file
+    print(f"Loading CSV file: {csv_file}")
+    try:
+        with open(csv_file, 'r') as f:
+            packet_text = f.read()
+    except Exception as e:
+        print(f"Error reading CSV file: {str(e)}")
+        return
+    
+    # Parse the packet data
+    packets = parse_packet_data(packet_text)
+    if not packets:
+        print("No packets parsed from the CSV file.")
+        return
+    
+    # Extract features
+    print("Extracting features...")
+    features = extract_features_from_packets(packets, time_window)
+    if not features:
+        print("No features extracted.")
+        return
+    
+    # Train the model
+    print("Training the model...")
+    model, X_train, X_test, y_train, y_test = train_model(features)
+    if model is None:
+        print("Model training failed.")
+        return
+    
+    # Save the model
+    print(f"Saving the model to {model_file}")
+    joblib.dump(model, model_file)
+    print("Training complete!")
+
+if __name__ == "__main__":
+    # Example usage
+    csv_file = "packet_data.csv"  # Generated by generate_packet_data.py
+    time_window = 5  # Same as in app.py
+    model_file = "dos_model.joblib"
+    main(csv_file, time_window, model_file)
